@@ -1,56 +1,48 @@
 #!/bin/zsh
-# Builds "Gemini Computer Use.app", installs it to ~/Applications, and installs the
-# sandbox-side proxy to ~/.local/share/gemini-mcp/computer-use/proxy.mjs.
+# Builds "Gemini Terminal Bridge.app", installs it to ~/Applications, and installs the
+# sandbox-side stdio MCP proxy to ~/.local/share/gemini-mcp/terminal-bridge/proxy.mjs.
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
-APP_NAME="Gemini Computer Use"
+APP_NAME="Gemini Terminal Bridge"
+BUNDLE_ID="io.github.gemini-terminal-bridge"
 BUILD="$ROOT/build/$APP_NAME.app"
 DEST="$HOME/Applications/$APP_NAME.app"
-PROXY_DIR="$HOME/.local/share/gemini-mcp/computer-use"
-NODE="${GCU_NODE:-$(command -v node)}"
+PROXY_DIR="$HOME/.local/share/gemini-mcp/terminal-bridge"
+NODE="${GTB_NODE:-$(command -v node)}"
+
+[[ -x "$NODE" ]] || { echo "node not found in PATH"; exit 1; }
+command -v swiftc >/dev/null || { echo "swiftc not found (install Xcode Command Line Tools: xcode-select --install)"; exit 1; }
 
 echo "→ node: $NODE"
-[[ -x /opt/homebrew/bin/agent-desktop ]] || { echo "agent-desktop missing at /opt/homebrew/bin/agent-desktop"; exit 1; }
-[[ -d "$ROOT/node_modules/sharp" ]] || (cd "$ROOT" && npm install)
+[[ -f "$ROOT/node_modules/@wonderwhy-er/desktop-commander/dist/index.js" ]] || (cd "$ROOT" && npm install)
 
-echo "→ building gcu-helper (background capture/OCR/input)"
-mkdir -p "$ROOT/build"
-swiftc -O -o "$ROOT/build/gcu-helper" "$ROOT/app/Helper.swift"
-
-if [[ "${1:-}" == "--helper-only" ]]; then
-  pkill -f "$ROOT/src/host.mjs" >/dev/null 2>&1 || true   # the app restarts the host
-  echo "Helper rebuilt; host restarted. App permissions are untouched."
-  exit 0
-fi
-
-echo "→ building app (macOS permissions must be granted again after this)"
+echo "→ building $APP_NAME.app"
 rm -rf "$BUILD"
 mkdir -p "$BUILD/Contents/MacOS" "$BUILD/Contents/Resources"
-swiftc -O -o "$BUILD/Contents/MacOS/GeminiComputerUse" "$ROOT/app/HostApp.swift"
+swiftc -O -o "$BUILD/Contents/MacOS/GeminiTerminalBridge" "$ROOT/app/HostApp.swift"
 cat > "$BUILD/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleIdentifier</key><string>dev.wenky.gemini-computer-use</string>
+  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleName</key><string>$APP_NAME</string>
   <key>CFBundleDisplayName</key><string>$APP_NAME</string>
-  <key>CFBundleExecutable</key><string>GeminiComputerUse</string>
+  <key>CFBundleExecutable</key><string>GeminiTerminalBridge</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.0.0</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
-  <key>NSScreenCaptureUsageDescription</key><string>Gemini 需要截图来查看并操作你允许的应用。</string>
-  <key>GCUHostScript</key><string>$ROOT/src/host.mjs</string>
-  <key>GCUNodePath</key><string>$NODE</string>
+  <key>GTBHostScript</key><string>$ROOT/src/host.mjs</string>
+  <key>GTBNodePath</key><string>$NODE</string>
 </dict>
 </plist>
 PLIST
-codesign --force --sign - --identifier dev.wenky.gemini-computer-use "$BUILD"
+codesign --force --sign - --identifier "$BUNDLE_ID" "$BUILD"
 
-echo "→ installing to $DEST"
+echo "→ installing app to $DEST"
 osascript -e "quit app \"$APP_NAME\"" >/dev/null 2>&1 || true
 pkill -f "$ROOT/src/host.mjs" >/dev/null 2>&1 || true
 sleep 1
@@ -65,10 +57,14 @@ cp "$ROOT/proxy/proxy.mjs" "$PROXY_DIR/proxy.mjs"
 chmod 644 "$PROXY_DIR/proxy.mjs"
 
 open "$DEST"
+
 cat <<EOF
 
-Done. In Gemini (task mode) add a local MCP server:
-  名称: computer-use
-  命令: $NODE $PROXY_DIR/proxy.mjs
-Grant "$APP_NAME" Accessibility + Screen Recording when macOS asks (menu bar "CU").
+Done! "$APP_NAME" is now running in your menu bar (>_).
+Recommended: click ">_" in the menu bar -> check "登录时启动" (Launch at Login).
+
+In Gemini Mac app (Task mode), add a Local MCP server:
+  服务器名称: terminal
+  命令:       $NODE $PROXY_DIR/proxy.mjs
+  沙盒设置:   默认 (keep Default sandbox)
 EOF
