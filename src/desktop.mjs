@@ -1,6 +1,7 @@
-// Long-lived connection to `agent-desktop mcp --headed`.
-// One child process serves every call, so there is no per-action process startup
-// and accessibility refs stay valid between observe and act.
+// Long-lived connections to `agent-desktop mcp`.
+// Default (background) mode uses accessibility actions and events posted to the target
+// process: no cursor movement, no focus change. A second `--headed` connection is only
+// used when a tool is explicitly asked to act in the foreground.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { homedir } from 'node:os'
@@ -16,33 +17,33 @@ export class DesktopError extends Error {
   }
 }
 
-let client = null
-let connecting = null
+const clients = { background: null, headed: null }
+const connecting = { background: null, headed: null }
 
-async function connect() {
+async function connect(mode) {
   const transport = new StdioClientTransport({
     command: BINARY,
-    args: ['mcp', '--headed'],
+    args: mode === 'headed' ? ['mcp', '--headed'] : ['mcp'],
     env: { ...process.env, AGENT_DESKTOP_HOME: STATE_DIR },
     stderr: 'inherit',
   })
   const next = new Client({ name: 'gemini-computer-use', version: '2.0.0' })
-  transport.onclose = () => { if (client === next) client = null }
+  transport.onclose = () => { if (clients[mode] === next) clients[mode] = null }
   await next.connect(transport)
-  client = next
+  clients[mode] = next
   return next
 }
 
-async function getClient() {
-  if (client) return client
-  connecting ??= connect().finally(() => { connecting = null })
-  return connecting
+async function getClient(mode) {
+  if (clients[mode]) return clients[mode]
+  connecting[mode] ??= connect(mode).finally(() => { connecting[mode] = null })
+  return connecting[mode]
 }
 
 // Calls an agent-desktop tool by its CLI name (e.g. "list-windows") and returns `data`.
-export async function desktop(command, args = {}, { timeoutMs = 20000 } = {}) {
+export async function desktop(command, args = {}, { timeoutMs = 20000, headed = false } = {}) {
   const name = 'desktop_' + command.replaceAll('-', '_')
-  const active = await getClient()
+  const active = await getClient(headed ? 'headed' : 'background')
   const result = await active.callTool({ name, arguments: args }, undefined, { timeout: timeoutMs })
   const envelope = result.structuredContent
     ?? safeParse(result.content?.find(item => item.type === 'text')?.text)
@@ -60,6 +61,8 @@ function safeParse(text) {
 }
 
 export async function closeDesktop() {
-  await client?.close().catch(() => {})
-  client = null
+  for (const mode of Object.keys(clients)) {
+    await clients[mode]?.close().catch(() => {})
+    clients[mode] = null
+  }
 }

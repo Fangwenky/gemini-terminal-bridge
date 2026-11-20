@@ -23,6 +23,24 @@ Gemini task mode ──stdio──▶ proxy/proxy.mjs (sandboxed, zero deps, for
 The proxy defines no tools, so adding tools to the host never requires re-adding the
 MCP server in Gemini.
 
+## Background operation
+
+Nothing moves the user's cursor or switches the frontmost app:
+
+- **Seeing**: `gcu-helper capture` grabs just the target window with ScreenCaptureKit (works when
+  it is covered, or on another Space behind a full-screen app) and runs Apple Vision OCR.
+  Gemini task mode drops images from MCP results, so observations are written as text:
+  numbered marks (accessibility elements + OCR lines) with 0–1000 positions.
+- **Clicking**: accessibility `AXPress` on the element (agent-desktop refs for windows on the
+  current Space; remote accessibility tokens for windows on other Spaces). Fallback is a
+  mouse event posted to the target process only (`CGEventPostToPid`), and finally
+  `foreground: true` uses the real mouse.
+- **Typing / keys**: keyboard events posted to the target process; no clipboard.
+- `run_steps` executes a list of actions in one tool call, so Gemini asks for approval once.
+
+`./scripts/install.sh --helper-only` rebuilds the helper without touching the app, so
+macOS permissions are kept. Only `app/HostApp.swift` changes require a full install.
+
 ## Tools
 
 | Tool | What it does |

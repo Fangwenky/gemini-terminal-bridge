@@ -1,15 +1,18 @@
-// Screen capture + Set-of-Mark overlay.
-// Produces one image Gemini can look at, with numbered boxes on the accessibility
-// elements it can act on, and remembers how image coordinates map to screen points.
+// Observation: window-only capture (works when the window is behind others), numbered
+// marks from the accessibility tree plus OCR text, and the coordinate mapping actions use.
+// Gemini task mode drops images from MCP results, so the text part is written to be
+// usable on its own: every mark has a label and a 0-1000 position.
 import sharp from 'sharp'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { desktop } from './desktop.mjs'
+import { helper, windowNumber } from './helper.mjs'
 import { ensureAllowed, SCREEN } from './policy.mjs'
 
 const MAX_SIDE = Number(process.env.GCU_MAX_SIDE || 1366)
-const MAX_MARKS = Number(process.env.GCU_MAX_MARKS || 120)
+const MAX_MARKS = Number(process.env.GCU_MAX_MARKS || 150)
+const SEND_IMAGES = process.env.GCU_IMAGES !== '0'
 // Unnamed elements with these roles are layout wrappers; marking them only adds noise.
 const CONTAINER_ROLES = new Set(['group', 'generic', 'scrollarea', 'webarea', 'splitgroup', 'layoutarea', 'unknown', 'section', 'region'])
 const COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4', '#008080', '#f032e6', '#9a6324']
@@ -18,6 +21,8 @@ const COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4', '#008080'
 export let lastView = null
 
 const area = b => Math.max(0, b.width) * Math.max(0, b.height)
+const center = b => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 })
+const inside = (p, b) => p.x >= b.x && p.x <= b.x + b.width && p.y >= b.y && p.y <= b.y + b.height
 
 function intersect(a, b) {
   const x = Math.max(a.x, b.x)
@@ -33,54 +38,94 @@ function iou(a, b) {
   return area(overlap) / (area(a) + area(b) - area(overlap))
 }
 
+// Includes windows that are hidden or on another Space (visible=false): they can still be
+// captured and, for most apps, driven through accessibility. Minimized windows are skipped.
 export async function listWindows(app) {
-  const windows = await desktop('list-windows', app ? { app } : {})
-  return windows.filter(window => window.visible && !window.minimized && window.bounds)
+  let windows = await desktop('list-windows')
+  if (app) {
+    // list-apps matches English names, localized names and bundle ids ("Calculator" -> 计算器).
+    const apps = (await desktop('list-apps', { app }).catch(() => ({ apps: [] }))).apps || []
+    const pids = new Set(apps.map(item => item.pid))
+    const wanted = app.toLowerCase()
+    windows = windows.filter(window => pids.has(window.pid) || window.app_name?.toLowerCase() === wanted)
+  }
+  return windows
+    .filter(window => !window.minimized && window.bounds)
+    .sort((a, b) => Number(b.visible) - Number(a.visible))
 }
 
-// Picks the window to observe: explicit id, else the app's focused/largest window,
-// else the globally focused window. Returns null for "whole screen".
+// Picks the window to observe: explicit id; else for an app, a window that appeared since
+// the last observation (dialogs, new documents), the previously observed one, or the largest.
 export async function resolveWindow({ app, window_id: windowId } = {}) {
   if (windowId) {
-    const all = await listWindows()
-    const match = all.find(window => window.id === windowId)
+    const match = (await listWindows()).find(window => window.id === windowId)
     if (!match) throw new Error(`Window ${windowId} is not visible. Call list_windows.`)
     return match
   }
   const candidates = (await listWindows(app)).filter(window => area(window.bounds) >= 10000)
   if (app && !candidates.length) throw new Error(`No visible window for "${app}". Use open_app first.`)
-  const focused = candidates.find(window => window.is_focused)
-  if (focused || !app) return focused || null
-  return candidates.reduce((best, window) => (area(window.bounds) > area(best.bounds) ? window : best))
-}
-
-async function captureDisplay(region) {
-  const displays = await desktop('list-displays')
-  const center = { x: region.x + region.width / 2, y: region.y + region.height / 2, width: 1, height: 1 }
-  let index = displays.findIndex(display => intersect(display.bounds, center))
-  if (index < 0) index = Math.max(0, displays.findIndex(display => display.is_primary))
-  const display = displays[index]
-  const directory = await mkdtemp(join(tmpdir(), 'gcu-'))
-  const file = join(directory, 'screen.png')
-  try {
-    await desktop('screenshot', { screen: index, output_path: file })
-    return { display, png: await readFile(file) }
-  } finally {
-    await rm(directory, { recursive: true, force: true })
+  if (!app) return candidates.find(window => window.is_focused) || null
+  const sameApp = lastView && candidates[0] && lastView.app === candidates[0].app_name
+  if (sameApp) {
+    const fresh = candidates.find(window => !lastView.knownWindows.includes(window.id))
+    if (fresh) return fresh
+    const previous = candidates.find(window => window.id === lastView.windowId)
+    if (previous) return previous
   }
+  return candidates.find(window => window.is_focused)
+    || candidates.reduce((best, window) => (area(window.bounds) > area(best.bounds) ? window : best))
 }
 
-async function collectMarks(window, region) {
-  if (!window) return []
-  let snapshot
+async function captureWindow(window, directory) {
+  const file = join(directory, 'window.png')
+  let shot
+  for (let attempt = 0; !shot; attempt++) {
+    try {
+      shot = await helper('capture', { window: windowNumber(window.id), out: file }, ['ocr'])
+    } catch (error) {
+      // ScreenCaptureKit occasionally fails to start a capture; it succeeds on retry.
+      if (attempt >= 2) throw error
+      await new Promise(resolve => setTimeout(resolve, 300))
+    }
+  }
+  return { png: await readFile(file), region: shot.frame, ocr: shot.text || [] }
+}
+
+async function captureScreen(directory) {
+  const displays = await desktop('list-displays')
+  const index = Math.max(0, displays.findIndex(display => display.is_primary))
+  const file = join(directory, 'screen.png')
+  await desktop('screenshot', { screen: index, output_path: file })
+  return { png: await readFile(file), region: { ...displays[index].bounds }, ocr: [] }
+}
+
+// Windows on another Space (e.g. behind a full-screen app) are not reachable through
+// agent-desktop; the helper finds them via remote accessibility tokens instead.
+async function helperMarks(window, region) {
+  const result = await helper('tree', { pid: window.pid, window: windowNumber(window.id) }).catch(() => null)
+  const kept = []
+  for (const item of result?.elements || []) {
+    const bounds = intersect(item, region)
+    if (!bounds || area(bounds) < 36 || area(bounds) >= area(region) * 0.6) continue
+    const label = String(item.label || '').replace(/\s+/g, ' ').slice(0, 60)
+    const role = item.role.replace(/^AX/, '').toLowerCase()
+    if ((!label && CONTAINER_ROLES.has(role)) || kept.some(mark => iou(mark.bounds, bounds) > 0.85)) continue
+    kept.push({ kind: 'axp', role, label, actions: item.actions, bounds })
+    if (kept.length >= MAX_MARKS) break
+  }
+  return kept
+}
+
+async function accessibilityMarks(window, region) {
+  if (!window.visible) return helperMarks(window, region)
+  let snapshot = null
   const options = { window_id: window.id, interactive_only: true, include_bounds: true, compact: true, max_depth: 30 }
   for (let attempt = 0; attempt < 2 && !snapshot; attempt++) {
     // A freshly launched window often has no accessibility tree for a moment; retry once.
     if (attempt) await new Promise(resolve => setTimeout(resolve, 700))
     snapshot = await desktop('snapshot', options).catch(() => null)
   }
-  // Apps with no usable accessibility tree still work through coordinates.
-  if (!snapshot) return []
+  if (!snapshot) return helperMarks(window, region)
   const regionArea = area(region)
   const kept = []
   const visit = node => {
@@ -93,95 +138,113 @@ async function collectMarks(window, region) {
     if (node.ref_id && bounds && !hidden && !secure && !anonymousContainer
       && area(bounds) >= 36 && area(bounds) < regionArea * 0.6
       && !kept.some(mark => iou(mark.bounds, bounds) > 0.85)) {
-      kept.push({ ref: node.ref_id, role: node.role, label, actions: node.available_actions || [], bounds })
+      kept.push({ kind: 'ax', ref: node.ref_id, role: node.role, label, actions: node.available_actions || [], bounds })
     }
     for (const child of node.children || []) visit(child)
   }
   visit(snapshot.tree)
-  return kept.map((mark, index) => ({ id: index + 1, ...mark }))
+  return kept
+}
+
+// OCR lines that are not already covered by an accessibility mark become text marks.
+function textMarks(ocr, region, axMarks) {
+  return ocr
+    .filter(item => item.text.trim() && item.confidence >= 0.3)
+    .map(item => ({
+      kind: 'text',
+      role: 'text',
+      label: item.text.replace(/\s+/g, ' ').slice(0, 80),
+      actions: [],
+      bounds: {
+        x: region.x + item.x * region.width,
+        y: region.y + item.y * region.height,
+        width: item.w * region.width,
+        height: item.h * region.height,
+      },
+    }))
+    .filter(mark => !axMarks.some(ax => inside(center(mark.bounds), ax.bounds)
+      && (!ax.label || ax.label.includes(mark.label) || mark.label.includes(ax.label) || mark.label.length <= 3)))
 }
 
 function overlaySvg(marks, region, width, height) {
   const sx = width / region.width
   const sy = height / region.height
-  const parts = marks.map(mark => {
+  const parts = marks.filter(mark => mark.kind !== 'text').map(mark => {
     const color = COLORS[mark.id % COLORS.length]
     const x = (mark.bounds.x - region.x) * sx
     const y = (mark.bounds.y - region.y) * sy
-    const w = mark.bounds.width * sx
-    const h = mark.bounds.height * sy
     const text = String(mark.id)
-    const labelWidth = 7 * text.length + 6
-    // Label sits inside the box's top-left corner so it is never confused with a neighbour.
-    const labelY = y
-    return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" fill="none" stroke="${color}" stroke-width="1.5"/>`
-      + `<rect x="${x.toFixed(1)}" y="${labelY.toFixed(1)}" width="${labelWidth}" height="14" fill="${color}"/>`
-      + `<text x="${(x + 3).toFixed(1)}" y="${(labelY + 11).toFixed(1)}" font-family="Menlo, monospace" font-size="11" font-weight="bold" fill="#fff">${text}</text>`
+    return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(mark.bounds.width * sx).toFixed(1)}" height="${(mark.bounds.height * sy).toFixed(1)}" fill="none" stroke="${color}" stroke-width="1.5"/>`
+      + `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${7 * text.length + 6}" height="14" fill="${color}"/>`
+      + `<text x="${(x + 3).toFixed(1)}" y="${(y + 11).toFixed(1)}" font-family="Menlo, monospace" font-size="11" font-weight="bold" fill="#fff">${text}</text>`
   })
   return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${parts.join('')}</svg>`)
 }
 
-// Captures the target window (or the whole display) and returns MCP content blocks.
-export async function observe({ app, window_id, marks = true, focus = true, wholeScreen = false } = {}) {
+function normalized(point, region) {
+  return {
+    x: Math.round(((point.x - region.x) / region.width) * 1000),
+    y: Math.round(((point.y - region.y) / region.height) * 1000),
+  }
+}
+
+// Captures the target window (or the whole display). Never moves the cursor or changes focus.
+export async function observe({ app, window_id, marks = true, wholeScreen = false } = {}) {
   const window = wholeScreen ? null : await resolveWindow({ app, window_id })
   await ensureAllowed(window ? window.app_name : SCREEN)
-  if (window && focus && !window.is_focused) {
-    await desktop('focus-window', { window_id: window.id }).catch(() => {})
-  }
-  const probe = window ? window.bounds : { x: 0, y: 0, width: 1, height: 1 }
-  const { display, png } = await captureDisplay(probe)
-  const region = window ? intersect(window.bounds, display.bounds) : { ...display.bounds }
-  if (!region) throw new Error('The window is off screen.')
 
-  const scale = display.scale || 1
-  const crop = {
-    left: Math.round((region.x - display.bounds.x) * scale),
-    top: Math.round((region.y - display.bounds.y) * scale),
-    width: Math.round(region.width * scale),
-    height: Math.round(region.height * scale),
+  const directory = await mkdtemp(join(tmpdir(), 'gcu-'))
+  let shot
+  try {
+    shot = window ? await captureWindow(window, directory) : await captureScreen(directory)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
   }
+  const { png, region } = shot
+
+  const axMarks = window && marks ? await accessibilityMarks(window, region) : []
+  const ocrMarks = marks ? textMarks(shot.ocr, region, axMarks) : []
+  const markList = [...axMarks, ...ocrMarks].map((mark, index) => ({ id: index + 1, ...mark }))
+
   const meta = await sharp(png).metadata()
-  crop.width = Math.min(crop.width, meta.width - crop.left)
-  crop.height = Math.min(crop.height, meta.height - crop.top)
+  const fit = Math.min(1, MAX_SIDE / Math.max(meta.width, meta.height))
+  const width = Math.round(meta.width * fit)
+  const height = Math.round(meta.height * fit)
 
-  const fit = Math.min(1, MAX_SIDE / Math.max(crop.width, crop.height))
-  const width = Math.round(crop.width * fit)
-  const height = Math.round(crop.height * fit)
-  const markList = marks ? await collectMarks(window, region) : []
-
-  let image = sharp(png).extract(crop).resize(width, height)
-  if (markList.length) {
-    image = sharp(await image.png().toBuffer()).composite([{ input: overlaySvg(markList, region, width, height) }])
-  }
-  const jpeg = await image.jpeg({ quality: 82 }).toBuffer()
-
+  const windows = window ? await listWindows(window.app_name).catch(() => []) : []
   lastView = {
     wholeScreen: !window,
     app: window?.app_name ?? null,
+    pid: window?.pid ?? null,
     windowId: window?.id ?? null,
-    title: window?.title ?? null,
+    knownWindows: windows.map(item => item.id),
     region,
-    width,
-    height,
     marks: new Map(markList.map(mark => [mark.id, mark])),
   }
 
+  const lines = markList.map(mark => {
+    const at = normalized(center(mark.bounds), region)
+    const name = mark.label ? ` "${mark.label}"` : ''
+    return `[${mark.id}] ${mark.role}${name} @${at.x},${at.y}`
+  })
   const header = window
-    ? `Window "${window.title || ''}" of ${window.app_name} (window_id ${window.id}).`
+    ? `Window "${window.title || ''}" of ${window.app_name} (window_id ${window.id}${window.is_focused ? ', frontmost' : ', in background'}).`
     : 'Whole screen.'
-  const lines = markList.map(mark => `[${mark.id}] ${mark.role}${mark.label ? ` "${mark.label}"` : ''}`)
   const text = [
     header,
-    `Image ${width}x${height}. For x/y arguments use coordinates normalized to 0-1000 across this image (0,0 = top-left, 1000,1000 = bottom-right).`,
-    markList.length
-      ? `Numbered boxes are clickable elements; prefer passing mark=<number>:\n${lines.join('\n')}`
-      : 'No accessibility marks for this view; use x/y coordinates.',
+    'Positions are x,y on a 0-1000 grid over the window (0,0 top-left). "text" marks come from OCR of the screen.',
+    markList.length ? lines.join('\n') : 'Nothing recognised in this view.',
   ].join('\n')
 
-  return [
-    { type: 'image', data: jpeg.toString('base64'), mimeType: 'image/jpeg' },
-    { type: 'text', text },
-  ]
+  const content = [{ type: 'text', text }]
+  if (SEND_IMAGES) {
+    let image = sharp(png).resize(width, height)
+    if (axMarks.length) {
+      image = sharp(await image.png().toBuffer()).composite([{ input: overlaySvg(markList, region, width, height) }])
+    }
+    content.unshift({ type: 'image', data: (await image.jpeg({ quality: 80 }).toBuffer()).toString('base64'), mimeType: 'image/jpeg' })
+  }
+  return content
 }
 
 // Converts a mark or normalized (0-1000) point from the last observation to screen points.
@@ -190,8 +253,7 @@ export function toScreenPoint({ mark, x, y }) {
   if (mark !== undefined) {
     const found = lastView.marks.get(Number(mark))
     if (!found) throw new Error(`Mark ${mark} is not in the last observation. Call observe again.`)
-    const b = found.bounds
-    return { x: b.x + b.width / 2, y: b.y + b.height / 2, mark: found }
+    return { ...center(found.bounds), mark: found }
   }
   if (typeof x !== 'number' || typeof y !== 'number') throw new Error('Pass mark, or both x and y.')
   const r = lastView.region

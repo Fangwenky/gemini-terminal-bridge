@@ -14,7 +14,17 @@ echo "→ node: $NODE"
 [[ -x /opt/homebrew/bin/agent-desktop ]] || { echo "agent-desktop missing at /opt/homebrew/bin/agent-desktop"; exit 1; }
 [[ -d "$ROOT/node_modules/sharp" ]] || (cd "$ROOT" && npm install)
 
-echo "→ building app"
+echo "→ building gcu-helper (background capture/OCR/input)"
+mkdir -p "$ROOT/build"
+swiftc -O -o "$ROOT/build/gcu-helper" "$ROOT/app/Helper.swift"
+
+if [[ "${1:-}" == "--helper-only" ]]; then
+  pkill -f "$ROOT/src/host.mjs" >/dev/null 2>&1 || true   # the app restarts the host
+  echo "Helper rebuilt; host restarted. App permissions are untouched."
+  exit 0
+fi
+
+echo "→ building app (macOS permissions must be granted again after this)"
 rm -rf "$BUILD"
 mkdir -p "$BUILD/Contents/MacOS" "$BUILD/Contents/Resources"
 swiftc -O -o "$BUILD/Contents/MacOS/GeminiComputerUse" "$ROOT/app/HostApp.swift"
