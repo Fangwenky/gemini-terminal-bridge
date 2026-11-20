@@ -1,0 +1,75 @@
+# Gemini Computer Use (v2)
+
+Gives the Gemini desktop app's **task mode** real computer use on macOS through MCP:
+it sees the screen (screenshots with numbered element boxes) and clicks / types / scrolls.
+
+## Why this shape
+
+Gemini task mode runs MCP servers in a sandbox that blocks Accessibility and Screen
+Recording, but allows `127.0.0.1`. So the work is split:
+
+```
+Gemini task mode ──stdio──▶ proxy/proxy.mjs (sandboxed, zero deps, forwards JSON-RPC)
+                                   │ HTTP 127.0.0.1 + bearer token
+                                   ▼
+            src/host.mjs (MCP server, outside the sandbox)
+                                   │ one long-lived child process
+                                   ▼
+            agent-desktop mcp --headed  (AX tree, screenshots, mouse, keyboard)
+
+"Gemini Computer Use.app" (menu bar "CU") owns the macOS permissions and keeps host.mjs running.
+```
+
+The proxy defines no tools, so adding tools to the host never requires re-adding the
+MCP server in Gemini.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `observe(app?, window_id?, marks?, whole_screen?)` | Screenshot of the window, with numbered boxes on clickable accessibility elements and a text list of them |
+| `click(mark \| x,y, button, count, modifiers, method)` | Accessibility press for marks, physical mouse otherwise. x,y are 0–1000 over the last image |
+| `type_text(text, mark?/x,y?, clear_first, submit)` | Paste-based typing (any language). Clipboard is restored |
+| `press_key(combo)` | `return`, `escape`, `cmd+a`, `shift+tab`… |
+| `scroll(direction, amount, mark?/x,y?)` | Mouse wheel |
+| `drag(from…, to…)` | Mouse drag |
+| `open_app(app)`, `list_windows()`, `wait(seconds)` | |
+
+Every action returns a fresh screenshot by default (`observe_after: true`), so the model
+can check the result without an extra call.
+
+## Install
+
+```sh
+npm install
+./scripts/install.sh
+```
+
+Then:
+
+1. Grant **Gemini Computer Use** both *Accessibility* and *Screen Recording* in System
+   Settings → Privacy & Security (menu bar `CU` → 请求/检查权限). Re-grant after every
+   rebuild, because the app is ad-hoc signed.
+2. In Gemini → task mode → add a **local MCP server**:
+   - Command: `/opt/homebrew/bin/node /Users/wenky/.local/share/gemini-mcp/computer-use/proxy.mjs`
+   - Keep the default sandbox.
+
+## Safety
+
+The first time Gemini targets an app, a native dialog asks you to allow it. Answers are stored in
+`~/Library/Application Support/Gemini Computer Use/config.json` (`approved_apps`,
+`blocked_apps`, `confirm_new_apps`). Password managers and Keychain are blocked by default.
+The host only listens on 127.0.0.1, rejects requests with an `Origin` header, and requires
+the token in `~/.local/share/gemini-mcp/computer-use/endpoint.json` (mode 600).
+
+## Development
+
+```sh
+node src/host.mjs                 # run host from a terminal that has the permissions
+node scripts/smoke.mjs calculator # end-to-end via the proxy: 7+8 in Calculator using marks
+node scripts/smoke-mouse.mjs      # coordinates, keyboard, paste
+node scripts/try-observe.mjs Safari   # writes /tmp/gcu-observe.jpg
+```
+
+Logs: `~/Library/Logs/GeminiComputerUse.log`. Env knobs: `GCU_MAX_SIDE` (image long side,
+default 1366), `GCU_MAX_MARKS` (default 120).
