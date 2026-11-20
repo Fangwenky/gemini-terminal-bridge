@@ -43,6 +43,16 @@ Nothing moves the user's cursor or switches the frontmost app:
 `./scripts/install.sh --helper-only` rebuilds the helper without touching the app, so
 macOS permissions are kept. Only `app/HostApp.swift` changes require a full install.
 
+## Local terminal (Desktop Commander, unsandboxed)
+
+Gemini's sandbox blocks `~/.ssh`, writes to `/opt/homebrew`, and the old Desktop Commander entry
+also overrode `HOME`. The host now runs Desktop Commander itself (`src/bridge.mjs`) with the
+user's login-shell environment, and the proxy reaches it with an argument:
+
+- Gemini command: `/opt/homebrew/bin/node /Users/wenky/.local/share/gemini-mcp/computer-use/proxy.mjs terminal`
+- Processes started with `start_process` live in the host, so they survive Gemini reconnecting.
+- Check: `node scripts/smoke-terminal.mjs` (PATH, Homebrew write, ~/.ssh, `ssh -T git@github.com`, `gh auth status`).
+
 ## Tools
 
 | Tool | What it does |
