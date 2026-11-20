@@ -26,7 +26,7 @@ const mark = label => {
   return Number(match[1])
 }
 const keys = ['(全部清除|清除|All Clear|Clear)', '1', '2', '(乘|Multiply)', '3', '4', '(等于|Equals)']
-const after = await call('run_steps', { steps: keys.map(label => ({ action: 'click', mark: mark(label) })) })
+const after = await call('act', { steps: keys.map(label => ({ action: 'click', mark: mark(label) })) })
 const frontAfter = (await call('list_windows')).split('\n').find(line => line.endsWith('frontmost'))
 console.log('result shows 408:', /"408"/.test(after))
 console.log('frontmost unchanged:', frontBefore === frontAfter, `(${frontAfter})`)

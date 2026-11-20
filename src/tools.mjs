@@ -1,5 +1,5 @@
 // The tool surface Gemini sees. Everything runs in the background by default: no cursor
-// movement, no focus change. `run_steps` batches many actions into one tool call.
+// movement, no focus change. All actions go through `act`, which takes a list of steps.
 import * as z from 'zod'
 import { desktop } from './desktop.mjs'
 import { helper, windowNumber } from './helper.mjs'
@@ -9,10 +9,10 @@ import { lastView, listWindows, observe, toScreenPoint } from './vision.mjs'
 export const INSTRUCTIONS = `Mac computer use that works in the background (it does not move the user's mouse or switch windows).
 Loop: observe(app) -> act -> read the new observation returned by the action.
 - An observation lists numbered marks: accessibility elements (button, textfield, ...) and OCR "text", each with an @x,y position on a 0-1000 grid over the window.
-- Act with mark=<number> when possible; otherwise x,y on the 0-1000 grid.
-- Prefer run_steps to do several actions in one call (e.g. click 1, click 2, type, press return).
+- All actions go through one tool, act, which takes a list of steps. Each act call needs the user's approval, so batch every step you can plan from the current observation into a single call.
+- Target with mark=<number> when possible; otherwise x,y on the 0-1000 grid.
 - Mark numbers change after every observation: only use numbers from the latest one.
-- If a background click had no visible effect, retry once with foreground=true (this briefly uses the real mouse).`
+- If a background click had no visible effect, retry that step once with foreground:true (this briefly uses the real mouse).`
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const round = p => ({ x: Math.round(p.x), y: Math.round(p.y) })
@@ -126,16 +126,11 @@ async function doDrag(args) {
 
 // ---- schemas --------------------------------------------------------------------------
 
-const markOrPoint = {
-  mark: z.number().int().optional().describe('Mark number from the latest observation.'),
-  x: z.number().optional().describe('0-1000 across the window.'),
-  y: z.number().optional().describe('0-1000 down the window.'),
-}
 const observeAfter = z.boolean().default(true).describe('Return a new observation after acting.')
-const foreground = z.boolean().default(false).describe('Use the real mouse instead of background input. Only if background had no effect.')
 
 const step = z.object({
-  action: z.enum(['click', 'type', 'key', 'scroll', 'wait']),
+  action: z.enum(['open', 'click', 'type', 'key', 'scroll', 'drag', 'wait']),
+  app: z.string().optional().describe('For open: app name or bundle id.'),
   mark: z.number().int().optional(),
   x: z.number().optional(),
   y: z.number().optional(),
@@ -148,10 +143,38 @@ const step = z.object({
   direction: z.enum(['up', 'down', 'left', 'right']).optional(),
   amount: z.number().optional(),
   seconds: z.number().max(10).optional().describe('For wait.'),
+  to_mark: z.number().int().optional().describe('For drag: destination mark (start is mark or x,y).'),
+  to_x: z.number().optional(),
+  to_y: z.number().optional(),
+  foreground: z.boolean().optional().describe('click/drag with the real mouse; only if background had no effect.'),
 })
+
+async function doOpen({ app }) {
+  if (!app) throw new Error('open step needs app')
+  await ensureAllowed(app)
+  await desktop('launch', { app }, { timeoutMs: 30000 })
+  let windows = []
+  for (let attempt = 0; attempt < 10 && !windows.length; attempt++) {
+    await sleep(400)
+    windows = await listWindows(app).catch(() => [])
+  }
+  if (!windows.length) {
+    await desktop('launch', { app, activate: true }, { timeoutMs: 30000 })
+    windows = await listWindows(app).catch(() => [])
+  }
+  if (windows[0]) await approve(windows[0].app_name)
+  // Make the opened app the target of following steps.
+  await observe({ app: windows[0]?.app_name || app })
+  return `Opened ${app}.`
+}
 
 async function runStep(item) {
   switch (item.action) {
+    case 'open': return doOpen(item)
+    case 'drag': return doDrag({
+      from_mark: item.mark, from_x: item.x, from_y: item.y,
+      to_mark: item.to_mark, to_x: item.to_x, to_y: item.to_y, foreground: item.foreground,
+    })
     case 'click': return doClick(item)
     case 'type':
       if (typeof item.text !== 'string') throw new Error('type step needs text')
@@ -193,29 +216,12 @@ export const TOOLS = {
     },
   },
 
-  open_app: {
-    description: 'Launch an app (without stealing focus when possible), then observe it.',
-    input: { app: z.string().describe('App name or bundle id.') },
-    async run({ app }) {
-      await ensureAllowed(app)
-      await desktop('launch', { app }, { timeoutMs: 30000 })
-      let windows = []
-      for (let attempt = 0; attempt < 10 && !windows.length; attempt++) {
-        await sleep(400)
-        windows = await listWindows(app).catch(() => [])
-      }
-      if (!windows.length) {
-        await desktop('launch', { app, activate: true }, { timeoutMs: 30000 })
-        windows = await listWindows(app).catch(() => [])
-      }
-      if (windows[0]) await approve(windows[0].app_name)
-      return [{ type: 'text', text: `Opened ${app}.` }, ...(await observe({ app: windows[0]?.app_name || app }))]
-    },
-  },
-
-  run_steps: {
-    description: 'Do several actions in order with one call, then observe once. Steps: {action:"click",mark|x,y}, {action:"type",text,mark?,submit?}, {action:"key",combo}, {action:"scroll",direction}, {action:"wait",seconds}. Stops at the first failing step.',
-    input: { steps: z.array(step).min(1).max(30), observe_after: observeAfter },
+  act: {
+    description: 'Perform actions on the Mac in the background (no mouse takeover), then return a fresh observation. '
+      + 'Put every step you can already plan into ONE call, e.g. [{action:"click",mark:5},{action:"click",mark:9},{action:"type",text:"hello",submit:true}]. '
+      + 'Step actions: open{app} | click{mark|x,y, button?, count?} | type{text, mark?, clear_first?, submit?} | key{combo} | scroll{direction, amount?, mark?} | drag{mark|x,y -> to_mark|to_x,to_y} | wait{seconds}. '
+      + 'Marks refer to the latest observation; after an open step, observe again before using marks of the new app. Stops at the first failing step.',
+    input: { steps: z.array(step).min(1).max(40), observe_after: observeAfter },
     async run({ steps, observe_after }) {
       const log = []
       for (const [index, item] of steps.entries()) {
@@ -229,73 +235,6 @@ export const TOOLS = {
       }
       const summary = log.join('\n')
       return observe_after ? observeAgain(summary) : [{ type: 'text', text: summary }]
-    },
-  },
-
-  click: {
-    description: 'Click a mark or an x,y point (0-1000) from the latest observation, in the background.',
-    input: {
-      ...markOrPoint,
-      button: z.enum(['left', 'right']).default('left'),
-      count: z.number().int().min(1).max(3).default(1).describe('2 = double click.'),
-      foreground,
-      observe_after: observeAfter,
-    },
-    async run(args) {
-      const summary = await doClick(args)
-      return args.observe_after ? observeAgain(summary) : [{ type: 'text', text: summary }]
-    },
-  },
-
-  type_text: {
-    description: 'Type text (any language) into the observed app, optionally into a mark/point first. Does not use the clipboard or move the mouse.',
-    input: {
-      text: z.string().max(20000),
-      ...markOrPoint,
-      clear_first: z.boolean().default(false).describe('Select all (cmd+a) before typing.'),
-      submit: z.boolean().default(false).describe('Press return afterwards.'),
-      observe_after: observeAfter,
-    },
-    async run(args) {
-      const summary = await doType(args)
-      return args.observe_after ? observeAgain(summary) : [{ type: 'text', text: summary }]
-    },
-  },
-
-  press_key: {
-    description: 'Send a key or shortcut to the observed app in the background, e.g. "return", "escape", "tab", "cmd+c", "down".',
-    input: { combo: z.string(), observe_after: observeAfter },
-    async run(args) {
-      const summary = await doKey(args)
-      return args.observe_after ? observeAgain(summary) : [{ type: 'text', text: summary }]
-    },
-  },
-
-  scroll: {
-    description: 'Scroll over a mark/point (default: centre of the observed window).',
-    input: {
-      direction: z.enum(['up', 'down', 'left', 'right']),
-      amount: z.number().min(1).max(50).default(5),
-      ...markOrPoint,
-      observe_after: observeAfter,
-    },
-    async run(args) {
-      const summary = await doScroll(args)
-      return args.observe_after ? observeAgain(summary) : [{ type: 'text', text: summary }]
-    },
-  },
-
-  drag: {
-    description: 'Drag from one mark/point to another.',
-    input: {
-      from_mark: z.number().int().optional(), from_x: z.number().optional(), from_y: z.number().optional(),
-      to_mark: z.number().int().optional(), to_x: z.number().optional(), to_y: z.number().optional(),
-      foreground,
-      observe_after: observeAfter,
-    },
-    async run(args) {
-      const summary = await doDrag(args)
-      return args.observe_after ? observeAgain(summary) : [{ type: 'text', text: summary }]
     },
   },
 }

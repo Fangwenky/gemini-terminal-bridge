@@ -36,7 +36,9 @@ Nothing moves the user's cursor or switches the frontmost app:
   mouse event posted to the target process only (`CGEventPostToPid`), and finally
   `foreground: true` uses the real mouse.
 - **Typing / keys**: keyboard events posted to the target process; no clipboard.
-- `run_steps` executes a list of actions in one tool call, so Gemini asks for approval once.
+- Gemini asks for approval on every call to a non-read-only tool, so there is exactly one action
+  tool, `act`, which takes a list of steps. `observe` and `list_windows` are read-only and run
+  without a prompt. Gemini caches the tool list when the MCP is added: re-add it after tool changes.
 
 `./scripts/install.sh --helper-only` rebuilds the helper without touching the app, so
 macOS permissions are kept. Only `app/HostApp.swift` changes require a full install.
